@@ -38,12 +38,12 @@ b = judge_batch({s["key"]: s for s in picked}, {"use": {"type": "choice",
         "ignored": "returned memories were irrelevant or unused"}}}, intent="Judging recall usefulness")
 ```
 
-Wait with `while b.status()["running"]: await asyncio.sleep(3)`, then tally `collections.Counter(v["use"]["choice"] for v in b.results().values())`. Spot-check at least 3 `acted` and 2 `ignored` verdicts by reading their samples before trusting the tally. The judge costs real money (~$2.50 per 100 samples on a large model).
+Wait with `while b.status()["running"]: await asyncio.sleep(3)`, then tally `collections.Counter(v["use"]["choice"] for v in b.results().values())`. Spot-check at least 10 `acted` and 2 `ignored` verdicts by reading their full samples before trusting the tally. `judge_batch` picks a cheap judge model and cannot be pointed at another one. For a figure you will quote, re-judge the `acted` samples with `completion(prompt, model="slow", schema=…)`; `.wait()` returns the parsed object.
 
 ## 3. Report
 
 Tables for: calls by tool and origin, weekly trend, DB metrics, same-week origin comparison, usefulness tally. Always state these limits:
-- **Injection is not logged.** Memories injected into the system prompt each turn leave no trace, so "returned in 0 sessions" does not mean unused.
+- **Injection is logged only from mempg 0.5.0** (`memory_injections`, one row per memory and session). Before that it left no trace, so for older memories "returned in 0 sessions" does not mean unused.
 - `memory_recalls` keeps one row per (memory, session) and loses rows when a memory is forgotten; it counts sessions, not calls.
 - Compare organic vs checkpoint only within a creation week; older memories had more chances to be returned.
 - The usefulness tally is a model's judgment over a sample, checked only by your spot-checks.

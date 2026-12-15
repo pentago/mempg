@@ -46,7 +46,7 @@ function actionsAfter(msgs: { m: Message }[], from: number): string {
     if (m.role !== "assistant") continue;
     for (const p of parts(m)) {
       if (p.type === "text" && p.text) out.push(`SAY: ${p.text.slice(0, 600)}`);
-      if (p.type === "toolCall") out.push(`CALL ${p.name}: ${JSON.stringify(p.arguments).slice(0, 400)}`);
+      if (p.type === "toolCall") out.push(`CALL ${p.name}: ${JSON.stringify(p.arguments).slice(0, 1000)}`);
     }
     if (out.length >= 14) break;
   }
@@ -153,9 +153,16 @@ const [cross] = (await sql`
   SELECT count(*) AS n, sum(CASE WHEN r.session_id <> coalesce(m.session_id, '') THEN 1 ELSE 0 END) AS other
   FROM memory_recalls r JOIN memories m ON m.id = r.memory_id
 `) as { n: number | string; other: number | string | null }[];
+// memory_injections exists only once a mempg >= 0.5.0 session has run.
+const injectedRows = (await sql`SELECT memory_id, min(injected_at) AS first FROM memory_injections GROUP BY memory_id`.catch(() => null)) as
+  | { memory_id: number | string; first: string | Date }[]
+  | null;
 await sql.close({ timeout: 0 });
 
 const returned = new Map(recallRows.map((r) => [Number(r.memory_id), Number(r.n)]));
+const injected = injectedRows && new Set(injectedRows.map((r) => Number(r.memory_id)));
+// Logging starts at the first injection row; memories used only before that look unused.
+const since = injectedRows?.length ? injectedRows.map((r) => new Date(r.first).toISOString().slice(0, 10)).sort()[0] : "";
 const live = rows.filter((r) => r.superseded_by == null);
 const byId = new Map(live.map((r) => [Number(r.id), r]));
 const histogram = new Map<string, number>();
@@ -199,6 +206,8 @@ out.push(
       ['"Remember that..." captures (user-requested tag)', rows.filter((r) => (typeof r.tags === "string" ? JSON.parse(r.tags) : r.tags).includes("user-requested")).length],
       ["Recall rows from another session than the write", `${Number(cross.other ?? 0)}/${Number(cross.n)} (${pct(Number(cross.other ?? 0), Number(cross.n))})`],
       ...["0", "1", "2-4", "5+"].map((b) => [`Live memories returned in ${b} sessions`, histogram.get(b) ?? 0]),
+      [`Live memories injected in 1+ sessions (logged since ${since || "-"})`, injected ? live.filter((r) => injected.has(Number(r.id))).length : "not logged (mempg < 0.5.0)"],
+      [`Live memories neither recalled nor injected (since ${since || "-"})`, injected ? live.filter((r) => !returned.has(Number(r.id)) && !injected.has(Number(r.id))).length : "-"],
     ],
   ),
 );

@@ -44,6 +44,7 @@ type PgRow = {
   embedding: string | null;
   superseded_by: number | null;
 };
+// memory_injections is not ported: it is usage telemetry, not ranking input.
 type Recall = { memory_id: number; session_id: string; recalled_at: string };
 // Timestamps travel as exact UTC text with Postgres' microseconds (a JS Date
 // would cut them to milliseconds). They sort with SQLite's own
