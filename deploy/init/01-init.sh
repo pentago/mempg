@@ -48,6 +48,15 @@ psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" <<-'EOSQL'
 	  recalled_at timestamptz NOT NULL DEFAULT now(),
 	  PRIMARY KEY (memory_id, session_id)
 	);
+
+	-- Which sessions had a memory injected into their system prompt. Usage
+	-- reporting only; kept apart from memory_recalls so it never feeds ranking.
+	CREATE TABLE memory_injections (
+	  memory_id  integer NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+	  session_id text NOT NULL,
+	  injected_at timestamptz NOT NULL DEFAULT now(),
+	  PRIMARY KEY (memory_id, session_id)
+	);
 EOSQL
 
 echo "mempg: created table memories in database $POSTGRES_DB"

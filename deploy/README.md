@@ -69,6 +69,15 @@ CREATE TABLE IF NOT EXISTS memory_recalls (
   PRIMARY KEY (memory_id, session_id)
 );
 
+-- Which sessions had a memory injected into their system prompt. Usage
+-- reporting only; kept apart from memory_recalls so it never feeds ranking.
+CREATE TABLE IF NOT EXISTS memory_injections (
+  memory_id  integer NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+  session_id text NOT NULL,
+  injected_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (memory_id, session_id)
+);
+
 -- Supersede tracking: memory_remember's `supersedes` argument sets this to
 -- link a corrected/replaced memory to its replacement. Non-null rows are
 -- history - hidden from normal recall/injection, never deleted outright.

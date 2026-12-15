@@ -110,7 +110,7 @@ describe("sqlite backend", () => {
     expect(foreign_keys).toBe(1);
     expect(journal_mode).toBe("wal");
     const tables = ((await sql`SELECT name FROM sqlite_master WHERE type = 'table'`) as { name: string }[]).map((r) => r.name);
-    expect(tables).toEqual(expect.arrayContaining(["memories", "memories_fts", "memory_recalls"]));
+    expect(tables).toEqual(expect.arrayContaining(["memories", "memories_fts", "memory_recalls", "memory_injections"]));
   });
 
   test("recall finds stemmed keywords, filters by all tags, and survives stopword/punctuation queries", async () => {
@@ -210,6 +210,40 @@ describe("sqlite backend", () => {
     expect(sessions.map((s) => s.session_id)).toEqual(["s1", "s2"]);
     await __internals.forget({ id }, { directory: d });
     expect(await sql`SELECT 1 FROM memory_recalls WHERE memory_id = ${id}`).toHaveLength(0);
+  });
+
+  test("injection logs each injected memory once per session, cache hits included, without boosting ranking", async () => {
+    const d = dir();
+    const id = await store("zzinj injection probe.", d);
+    __internals.invalidateInjection(d);
+    // s1 twice: the second call is a cache hit and must not duplicate.
+    for (const sessionID of ["s1", "s1", "s2"]) await __internals.handleTransform({ system: [] }, d, "zzinj", sessionID);
+    await until(async () => (await sql`SELECT 1 FROM memory_injections WHERE memory_id = ${id}`).length === 2, "injection records");
+    expect(await sql`SELECT 1 FROM memory_recalls WHERE memory_id = ${id}`).toHaveLength(0);
+    await __internals.forget({ id }, { directory: d });
+    expect(await sql`SELECT 1 FROM memory_injections WHERE memory_id = ${id}`).toHaveLength(0);
+  });
+
+  test("a cached id deleted elsewhere does not stop the rest of the block being logged", async () => {
+    const d = dir();
+    const gone = await store("zzstale first probe.", d);
+    const kept = await store("zzstale second probe.", d);
+    __internals.invalidateInjection(d);
+    await __internals.handleTransform({ system: [] }, d, "zzstale", "t1");
+    await until(async () => (await sql`SELECT 1 FROM memory_injections WHERE session_id = 't1'`).length === 2, "first records");
+    // Out-of-band delete: the cached block still lists `gone`.
+    await sql`DELETE FROM memories WHERE id = ${gone}`;
+    await __internals.handleTransform({ system: [] }, d, "zzstale", "t2");
+    await until(async () => (await sql`SELECT 1 FROM memory_injections WHERE memory_id = ${kept} AND session_id = 't2'`).length === 1, "cache-hit record");
+  });
+
+  test("injection history never boosts ranking", async () => {
+    const d = dir();
+    const injected = await store("zzinjrank beta plain entry.", d);
+    const newer = await store("zzinjrank gamma plain entry.", d);
+    for (let s = 0; s < 5; s++) await sql`INSERT INTO memory_injections (memory_id, session_id) VALUES (${injected}, ${`inj-${s}`})`;
+    // Equal text rank: recency decides, as if no injection had happened.
+    expect(ranked(await __internals.recall({ query: "zzinjrank" }, { directory: d }))).toEqual([newer, injected]);
   });
 
   test("the cross-session tiebreak breaks a near-tie without overriding relevance", async () => {

@@ -118,6 +118,12 @@ const SQLITE_SCHEMA = [
     recalled_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     PRIMARY KEY (memory_id, session_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS memory_injections (
+    memory_id   INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    session_id  TEXT    NOT NULL,
+    injected_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (memory_id, session_id)
+  )`,
 ];
 
 // Every DB entrypoint awaits this first. Bun opens (and creates) the SQLite
@@ -146,8 +152,9 @@ interface MemoryRow {
 }
 
 // Injected lines render each memory's origin project (memories are global),
-// so the injection queries must select project; id is never rendered.
-type InjectionRow = Pick<MemoryRow, "content" | "tags" | "date" | "project">;
+// so the injection queries must select project; id is never rendered, only
+// logged to memory_injections.
+type InjectionRow = Pick<MemoryRow, "id" | "content" | "tags" | "date" | "project">;
 
 // --- Dialect: the few SQL spots where Postgres and SQLite differ. Pure
 // builders of the backend's client, like the query builders below. ---
@@ -503,8 +510,8 @@ function formatBlock(rows: InjectionRow[], projectDir: string): string {
 }
 
 // Keyed by directory + prompt hash so retries hit the cache. Zero-row results are
-// cached too, so no-match prompts stop re-querying.
-const injectionCache = new Map<string, string>();
+// cached too, so no-match prompts stop re-querying. ids feed memory_injections.
+const injectionCache = new Map<string, { block: string; ids: number[] }>();
 
 // Retrieval query cap: FTS gains nothing from thousands of characters.
 function capPromptQuery(text: string): string {
@@ -528,7 +535,7 @@ function notSuperseded(client: SQL) {
 function buildRecencyQuery(client: SQL, directory: string) {
   // LIMIT 20: a candidate slice for collapseDupes, not the final block.
   return client`
-    SELECT content, coalesce(tags, '{}') AS tags,
+    SELECT id, content, coalesce(tags, '{}') AS tags,
            ${dateCol(client)} AS date,
            project
     FROM memories
@@ -568,7 +575,7 @@ function keywordScore(client: SQL, tsQuery: string, directory: string | null) {
 
 function buildRelevanceQuery(client: SQL, tsQuery: string, directory: string) {
   return client`
-    SELECT content, coalesce(tags, '{}') AS tags,
+    SELECT id, content, coalesce(tags, '{}') AS tags,
            ${dateCol(client)} AS date,
            project
     FROM memories
@@ -588,7 +595,7 @@ function buildRelevanceQuery(client: SQL, tsQuery: string, directory: string) {
 function buildVectorQuery(client: SQL, vec: number[], directory: string) {
   return nearest<InjectionRow>(
     client,
-    client`content, coalesce(tags, '{}') AS tags, ${dateCol(client)} AS date, project`,
+    client`id, content, coalesce(tags, '{}') AS tags, ${dateCol(client)} AS date, project`,
     client`AND ${visibleRows(client, directory)} AND ${notSuperseded(client)}`,
     vec,
     EMBED_CANDIDATES,
@@ -622,17 +629,45 @@ const STOPWORDS = new Set(
   ).split(" "),
 );
 
+// Which memories reached a session's prompt, idempotent per session via the
+// PK. Kept apart from memory_recalls so injection never feeds the
+// cross-session ranking boost, which would make injected rows self-reinforce.
+// Ids are re-read from memories: cached ids can outlive their rows (another
+// process or directory deleted them), and one dangling id would fail the
+// foreign key for the whole batch.
+function recordInjection(ids: number[], sessionID: string): void {
+  if (ids.length === 0) return;
+  const record = SQLITE
+    ? sql`
+        INSERT OR IGNORE INTO memory_injections (memory_id, session_id)
+        SELECT id, ${sessionID} FROM memories WHERE id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))
+      `
+    : sql`
+        INSERT INTO memory_injections (memory_id, session_id)
+        SELECT id, ${sessionID} FROM memories WHERE id = ANY(${sql.array(ids, "int8")})
+        ON CONFLICT (memory_id, session_id) DO NOTHING
+      `;
+  void record.catch((e: unknown) => {
+    const msg = e instanceof Error ? e.message : String(e);
+    // A Postgres install upgraded without the 0.5.0 DDL; SQLite creates the table itself.
+    const hint = msg.includes("does not exist") ? " (apply the memory_injections upgrade SQL in deploy/README.md)" : "";
+    logError("inject-log", `mempg injection record failed: ${msg}${hint}`);
+  });
+}
+
 async function handleTransform(
   output: { system: string[] },
   directory: string,
   prompt = "",
+  sessionID?: string,
 ): Promise<void> {
   if (!directory) return;
   const query = injectionMode === "relevance" ? prompt.trim() : "";
   const cacheKey = `${directory}\u0001${Bun.hash(query).toString(36)}`;
   const cached = injectionCache.get(cacheKey);
   if (cached !== undefined) {
-    if (cached) output.system.push(cached);
+    if (cached.block) output.system.push(cached.block);
+    if (sessionID) recordInjection(cached.ids, sessionID);
     return;
   }
   try {
@@ -657,13 +692,16 @@ async function handleTransform(
     }
     // No signal at all: recency beats an empty block. Vector hits alone count.
     if (rows.length === 0) rows = await inject(buildRecencyQuery(sql, directory));
-    const block = formatBlock(collapseDupes(rows), directory);
+    const kept = collapseDupes(rows);
+    const block = formatBlock(kept, directory);
+    const ids = kept.map((r) => r.id);
     if (injectionCache.size >= 32) {
       const firstKey = injectionCache.keys().next().value;
       if (firstKey !== undefined) injectionCache.delete(firstKey);
     }
-    injectionCache.set(cacheKey, block);
+    injectionCache.set(cacheKey, { block, ids });
     if (block) output.system.push(block);
+    if (sessionID) recordInjection(ids, sessionID);
   } catch (e: unknown) {
     logError("inject", `mempg injection failed: ${e instanceof Error ? e.message : String(e)}`);
   }
@@ -1954,7 +1992,7 @@ function mempg(pi: ExtensionAPI): void {
       // second time. Emitted on re-runs too: each run rebuilds the prompt.
       output.system.push(CAPTURE_NOTE);
     }
-    await handleTransform(output, project, capPromptQuery(event.prompt));
+    await handleTransform(output, project, capPromptQuery(event.prompt), ctx.sessionManager.getSessionId());
     if (output.system.length === 0) return;
     return { systemPrompt: [...event.systemPrompt, ...output.system] };
   });
